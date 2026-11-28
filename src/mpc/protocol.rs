@@ -196,6 +196,8 @@ pub enum MpcError {
     InputWithoutLabel(usize),
     /// No garbled gate was sent for the specified instruction.
     MissingGarbledGate(usize),
+    /// A garbled row for the specified instruction could not be decrypted (tampered or corrupt).
+    GarbledRowDecryptionFailed(usize),
     /// The output for the specified output register did not match the message authentication code.
     InvalidOutputMac(Reg),
     /// The output party received a wrong label from the evaluator.
@@ -1007,8 +1009,8 @@ fn evaluate(
                             .ok_or(MpcError::MissingGarbledGate(w))??;
                         let garbling_key = GarblingKey::new(label_x[p], label_y[p], w, i as u8);
                         let garbled_row = garbled_gate[i].clone();
-                        let (r, mac_r, label_share) =
-                            decrypt(&garbling_key, &garbled_row).expect("decryption failed");
+                        let (r, mac_r, label_share) = decrypt(&garbling_key, &garbled_row)
+                            .map_err(|_| MpcError::GarbledRowDecryptionFailed(w))?;
                         let Some(mac_r_for_eval) = mac_r.get(p_eval).copied() else {
                             return Err(MpcError::InvalidInputMacForInst(w).into());
                         };

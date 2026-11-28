@@ -636,6 +636,12 @@ pub(crate) async fn fashare(
     // 3 b) Pi broadcasts decommitment for macs.
     let mut dm_k = broadcast(channel, i, n, "fashare ver", &dmvec).await?;
     dm_k[i] = dmvec;
+    // Each decommitment is one bit byte followed by one 16-byte MAC per other party. The
+    // indexing below relies on this, so reject malformed messages instead of panicking.
+    let dm_len = 1 + (n - 1) * 16;
+    if dm_k.iter().flatten().any(|dm| dm.len() != dm_len) {
+        return Err(Error::InvalidLength);
+    }
 
     // 3 c) Compute bi to determine di_bi and send to all parties.
     let mut bi = [false; RHO];
@@ -1131,6 +1137,11 @@ async fn check_dvalue(
         let dvalues_macs_k = &dvalues_macs_all[k];
         for (j, dval) in d_values.iter_mut().enumerate().take(len) {
             let (d_value_p, d_macs_p) = &dvalues_macs_k[j];
+            // Without this check, a short `d_value_p` panics below and a short `d_macs_p`
+            // silently skips the MAC check for the remaining d-values (because of `zip`).
+            if d_value_p.len() != dval.len() || d_macs_p.len() != dval.len() {
+                return Err(Error::InvalidLength);
+            }
             let (_, y0key) = buckets[j][0].1.1.0[k];
             for (m, (d, dmac)) in dval.iter_mut().zip(d_macs_p).enumerate() {
                 let (_, ykey) = buckets[j][m + 1].1.1.0[k];
