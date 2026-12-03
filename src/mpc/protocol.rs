@@ -892,6 +892,16 @@ async fn input_processing(
             .enumerate()
         {
             if let Some(mask_other) = mask_other {
+                // Only an input of party p is p's to mask. Input instruction i
+                // writes register i (`Circuit::validate`), so this also keeps w
+                // inside the input labels the contributor answers a mask with.
+                let is_own_input = matches!(
+                    circ.insts.get(w).map(|inst| inst.op),
+                    Some(Op::Input(Input { party, .. })) if party as usize == p
+                );
+                if !is_own_input {
+                    return Err(MpcError::UnexpectedInputMask(w).into());
+                }
                 if masked_input.is_some() {
                     return Err(MpcError::ConflictingInputMask(w).into());
                 }
@@ -1011,8 +1021,12 @@ fn evaluate(
                             .ok_or(MpcError::MissingGarbledGate(w))??;
                         let garbling_key = GarblingKey::new(label_x[p], label_y[p], w, i as u8);
                         let garbled_row = garbled_gate[i].clone();
-                        let (r, mac_r, label_share) =
-                            decrypt(&garbling_key, &garbled_row).expect("decryption failed");
+                        // The row came from party p: one that does not decrypt
+                        // is p's deviation, not a reason to panic.
+                        let Ok((r, mac_r, label_share)) = decrypt(&garbling_key, &garbled_row)
+                        else {
+                            return Err(MpcError::InvalidGarbledRowForInst(w).into());
+                        };
                         let Some(mac_r_for_eval) = mac_r.get(p_eval).copied() else {
                             return Err(MpcError::InvalidInputMacForInst(w).into());
                         };
