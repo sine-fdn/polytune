@@ -188,6 +188,10 @@ pub enum MpcError {
     InvalidInputMacForInst(usize),
     /// Two different parties tried to provide an input mask for the input instruction.
     ConflictingInputMask(usize),
+    /// A party sent an input mask for an instruction that is not one of its inputs.
+    UnexpectedInputMask(usize),
+    /// The garbled row for the specified instruction did not decrypt.
+    InvalidGarbledRowForInst(usize),
     /// The specified instruction is not an input or the input is missing.
     InstWithoutInput(usize),
     /// No (masked) value was sent for the input instruction.
@@ -1193,7 +1197,7 @@ mod tests {
     use super::{Error, MpcError, mpc};
     use crate::{
         channel::{Channel, SimpleChannel},
-        mpc::data_types::Mac,
+        mpc::data_types::{GarbledGate, Mac},
         utils::{deserialize, serialize},
     };
 
@@ -1339,5 +1343,84 @@ mod tests {
             )
             .await;
         }
+    }
+
+    /// The first gate of a "preprocessed gates" message with every row's last byte flipped,
+    /// so that none of its rows decrypt. The evaluator decrypts one row per gate, and which
+    /// one depends on its labels, so all four are corrupted.
+    fn corrupt_first_garbled_gate(data: &[u8]) -> Option<Vec<u8>> {
+        let mut gates: Vec<GarbledGate> = deserialize(data).expect("a preprocessed gates message");
+        let first = gates.first_mut()?;
+        for row in first.0.iter_mut() {
+            *row.last_mut()? ^= 1;
+        }
+        Some(serialize(&gates).expect("re-encodes"))
+    }
+
+    #[tokio::test]
+    async fn an_undecryptable_garbled_row_is_an_error_not_a_panic() {
+        let prg = compile("pub fn main(x: u8, y: u8) -> bool { x >= y }").unwrap();
+        let garbler = 1;
+
+        assert_honest_parties_reject(
+            &prg,
+            &["200u8", "100u8"],
+            garbler,
+            "preprocessed gates",
+            corrupt_first_garbled_gate,
+            |e| matches!(e, MpcError::InvalidGarbledRowForInst(_)),
+        )
+        .await;
+    }
+
+    /// A "masked inputs" message with a mask claimed for the last register, which is never
+    /// an input: the inputs come first. Only rewrites a message that masks at least one of
+    /// the sender's real inputs.
+    fn claim_mask_for_last_register(data: &[u8]) -> Option<Vec<u8>> {
+        let mut masks: Vec<Option<bool>> = deserialize(data).expect("a masked inputs message");
+        if masks.iter().all(Option::is_none) {
+            return None;
+        }
+        let last = masks.last_mut()?;
+        if last.is_some() {
+            return None;
+        }
+        *last = Some(false);
+        Some(serialize(&masks).expect("re-encodes"))
+    }
+
+    #[tokio::test]
+    async fn the_evaluators_mask_for_a_register_that_is_no_input_is_an_error_not_a_panic() {
+        let prg = compile("pub fn main(x: u8, y: u8) -> bool { x >= y }").unwrap();
+        let evaluator = 0;
+
+        assert_honest_parties_reject(
+            &prg,
+            &["200u8", "100u8"],
+            evaluator,
+            "masked inputs",
+            claim_mask_for_last_register,
+            |e| matches!(e, MpcError::UnexpectedInputMask(_)),
+        )
+        .await;
+    }
+
+    /// Needs three parties: a garbler's stray mask crashes the other garblers, and with two
+    /// parties there is none. Every party checks every other party's masks, which this and
+    /// the evaluator's test pin down between them.
+    #[tokio::test]
+    async fn a_garblers_mask_for_a_register_that_is_no_input_is_an_error_not_a_panic() {
+        let prg = compile("pub fn main(x: u8, y: u8, z: u8) -> bool { x >= y && y >= z }").unwrap();
+        let garbler = 1;
+
+        assert_honest_parties_reject(
+            &prg,
+            &["200u8", "100u8", "7u8"],
+            garbler,
+            "masked inputs",
+            claim_mask_for_last_register,
+            |e| matches!(e, MpcError::UnexpectedInputMask(_)),
+        )
+        .await;
     }
 }
