@@ -1187,7 +1187,8 @@ fn chunk_size_iter(total: usize, chunk_size: usize) -> Box<dyn Iterator<Item = u
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use garble_lang::{compile, register_circuit::Circuit};
+    use futures_util::future::join_all;
+    use garble_lang::{GarbleProgram, compile, register_circuit::Circuit};
 
     use super::{Error, MpcError, mpc};
     use crate::{
@@ -1196,14 +1197,16 @@ mod tests {
         utils::{deserialize, serialize},
     };
 
-    /// A party that runs the protocol honestly except that it sends every entry of its
-    /// "output wire shares" message as `None` instead of its authenticated share.
-    struct WithholdingChannel {
+    /// A party that runs the protocol honestly except that it rewrites the message it sends
+    /// in one phase. `tamper` returns the rewritten message, or `None` to send it unchanged.
+    struct TamperingChannel {
         inner: SimpleChannel,
-        withheld: AtomicBool,
+        phase: &'static str,
+        tamper: fn(&[u8]) -> Option<Vec<u8>>,
+        tampered: AtomicBool,
     }
 
-    impl Channel for WithholdingChannel {
+    impl Channel for TamperingChannel {
         type SendError = <SimpleChannel as Channel>::SendError;
         type RecvError = <SimpleChannel as Channel>::RecvError;
 
@@ -1213,16 +1216,15 @@ mod tests {
             data: Vec<u8>,
             phase: &str,
         ) -> Result<(), Self::SendError> {
-            let data = if phase == "output wire shares" {
-                let mut shares: Vec<Option<(bool, Mac)>> =
-                    deserialize(&data).expect("an output wire shares message");
-                for share in shares.iter_mut().filter(|share| share.is_some()) {
-                    *share = None;
-                    self.withheld.store(true, Ordering::Relaxed);
+            let data = match (phase == self.phase)
+                .then(|| (self.tamper)(&data))
+                .flatten()
+            {
+                Some(tampered) => {
+                    self.tampered.store(true, Ordering::Relaxed);
+                    tampered
                 }
-                serialize(&shares).expect("re-encodes")
-            } else {
-                data
+                None => data,
             };
             self.inner.send_bytes_to(party, data, phase).await
         }
@@ -1236,57 +1238,106 @@ mod tests {
         }
     }
 
+    /// Runs `prg` with one party per input, party 0 as the evaluator and every party as an
+    /// output party, `deviant` sending through a [`TamperingChannel`].
+    ///
+    /// Panics unless the deviant tampered with a message and every honest party returned an
+    /// error that `expected` accepts.
+    async fn assert_honest_parties_reject(
+        prg: &GarbleProgram,
+        inputs: &[&str],
+        deviant: usize,
+        phase: &'static str,
+        tamper: fn(&[u8]) -> Option<Vec<u8>>,
+        expected: fn(&MpcError) -> bool,
+    ) {
+        let circuit: Circuit = prg.circuit.clone().unwrap_ssa().into();
+        let inputs: Vec<Vec<bool>> = inputs
+            .iter()
+            .enumerate()
+            .map(|(p, input)| prg.parse_arg(p, input).unwrap().as_bits())
+            .collect();
+        let p_eval = 0;
+        let p_out: Vec<usize> = (0..inputs.len()).collect();
+        let mut channels: Vec<Option<SimpleChannel>> = SimpleChannel::channels(inputs.len())
+            .into_iter()
+            .map(Some)
+            .collect();
+        let deviant_channel = TamperingChannel {
+            inner: channels[deviant].take().unwrap(),
+            phase,
+            tamper,
+            tampered: AtomicBool::new(false),
+        };
+        let honest_channels: Vec<(usize, SimpleChannel)> = channels
+            .into_iter()
+            .enumerate()
+            .filter_map(|(p, channel)| Some((p, channel?)))
+            .collect();
+
+        let honest_runs = join_all(honest_channels.iter().map(async |(p, channel)| {
+            let result = mpc(channel, &circuit, &inputs[*p], p_eval, *p, &p_out, None).await;
+            (*p, result)
+        }));
+        let deviant_run = mpc(
+            &deviant_channel,
+            &circuit,
+            &inputs[deviant],
+            p_eval,
+            deviant,
+            &p_out,
+            None,
+        );
+        // Once a deviation is caught, the deviant may wait for a message that will never
+        // come, so the run ends when the honest parties do instead of waiting for all.
+        tokio::pin!(honest_runs, deviant_run);
+        let honest_results = tokio::select! {
+            results = &mut honest_runs => results,
+            _ = &mut deviant_run => honest_runs.await,
+        };
+
+        assert!(
+            deviant_channel.tampered.load(Ordering::Relaxed),
+            "party {deviant} sent no {phase} message to tamper with"
+        );
+        for (p, result) in honest_results {
+            match result {
+                Err(Error::MpcError(e)) if expected(&e) => {}
+                Ok(output) => panic!(
+                    "party {deviant} tampered with its {phase} and party {p} still output {}",
+                    prg.parse_output(&output).unwrap()
+                ),
+                Err(e) => panic!("party {deviant} tampered with its {phase}, party {p}: {e:?}"),
+            }
+        }
+    }
+
+    /// Every entry of an "output wire shares" message sent as `None` instead of the
+    /// authenticated share.
+    fn withhold_output_shares(data: &[u8]) -> Option<Vec<u8>> {
+        let mut shares: Vec<Option<(bool, Mac)>> =
+            deserialize(data).expect("an output wire shares message");
+        if shares.iter().all(Option::is_none) {
+            return None;
+        }
+        shares.iter_mut().for_each(|share| *share = None);
+        Some(serialize(&shares).expect("re-encodes"))
+    }
+
     #[tokio::test]
     async fn a_withheld_output_share_is_an_error_not_a_flipped_output() {
         let prg = compile("pub fn main(x: u8, y: u8) -> bool { x >= y }").unwrap();
-        let circuit: Circuit = prg.circuit.clone().unwrap_ssa().into();
-        let inputs = [
-            prg.parse_arg(0, "200u8").unwrap().as_bits(),
-            prg.parse_arg(1, "100u8").unwrap().as_bits(),
-        ];
-        let (p_eval, p_out) = (0, [0, 1]);
 
         for deviant in [0, 1] {
-            let honest = 1 - deviant;
-            let mut channels = SimpleChannel::channels(2).into_iter();
-            let (c0, c1) = (channels.next().unwrap(), channels.next().unwrap());
-            let (honest_channel, deviant_inner) = if deviant == 0 { (c1, c0) } else { (c0, c1) };
-            let deviant_channel = WithholdingChannel {
-                inner: deviant_inner,
-                withheld: AtomicBool::new(false),
-            };
-
-            let (honest_result, _) = tokio::join!(
-                mpc(
-                    &honest_channel,
-                    &circuit,
-                    &inputs[honest],
-                    p_eval,
-                    honest,
-                    &p_out,
-                    None
-                ),
-                mpc(
-                    &deviant_channel,
-                    &circuit,
-                    &inputs[deviant],
-                    p_eval,
-                    deviant,
-                    &p_out,
-                    None
-                ),
-            );
-
-            assert!(deviant_channel.withheld.load(Ordering::Relaxed));
-            match honest_result {
-                Err(Error::MpcError(MpcError::InvalidOutputMac(_))) => {}
-                Ok(output) => panic!(
-                    "party {deviant} withheld its output share and party {honest} still output \
-                     {} (200 >= 100 is true)",
-                    prg.parse_output(&output).unwrap()
-                ),
-                Err(e) => panic!("expected InvalidOutputMac, got {e:?}"),
-            }
+            assert_honest_parties_reject(
+                &prg,
+                &["200u8", "100u8"],
+                deviant,
+                "output wire shares",
+                withhold_output_shares,
+                |e| matches!(e, MpcError::InvalidOutputMac(_)),
+            )
+            .await;
         }
     }
 }
