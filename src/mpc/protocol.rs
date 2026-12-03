@@ -1150,13 +1150,14 @@ async fn output(
                 let Some((_, key_r)) = mac_s_key_r.get(p).copied() else {
                     return Err(MpcError::InvalidOutputMac(out).into());
                 };
-                if let Some((r, mac_r)) = output_wire {
-                    if *mac_r != key_r ^ (*r & delta) {
-                        return Err(MpcError::InvalidOutputMac(out).into());
-                    } else if let Some(o) = output_wires.get(out.0 as usize).copied().flatten() {
-                        output_wires[out] = Some(o ^ r);
-                    };
-                }
+                let Some((r, mac_r)) = output_wire else {
+                    return Err(MpcError::InvalidOutputMac(out).into());
+                };
+                if *mac_r != key_r ^ (*r & delta) {
+                    return Err(MpcError::InvalidOutputMac(out).into());
+                } else if let Some(o) = output_wires.get(out.0 as usize).copied().flatten() {
+                    output_wires[out] = Some(o ^ r);
+                };
             }
         }
         // Here, we explicitly don't use unique_output_regs, as duplicate output registers
@@ -1180,5 +1181,112 @@ fn chunk_size_iter(total: usize, chunk_size: usize) -> Box<dyn Iterator<Item = u
         Box::new(iter.chain(Some(remainder)))
     } else {
         Box::new(iter)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use garble_lang::{compile, register_circuit::Circuit};
+
+    use super::{Error, MpcError, mpc};
+    use crate::{
+        channel::{Channel, SimpleChannel},
+        mpc::data_types::Mac,
+        utils::{deserialize, serialize},
+    };
+
+    /// A party that runs the protocol honestly except that it sends every entry of its
+    /// "output wire shares" message as `None` instead of its authenticated share.
+    struct WithholdingChannel {
+        inner: SimpleChannel,
+        withheld: AtomicBool,
+    }
+
+    impl Channel for WithholdingChannel {
+        type SendError = <SimpleChannel as Channel>::SendError;
+        type RecvError = <SimpleChannel as Channel>::RecvError;
+
+        async fn send_bytes_to(
+            &self,
+            party: usize,
+            data: Vec<u8>,
+            phase: &str,
+        ) -> Result<(), Self::SendError> {
+            let data = if phase == "output wire shares" {
+                let mut shares: Vec<Option<(bool, Mac)>> =
+                    deserialize(&data).expect("an output wire shares message");
+                for share in shares.iter_mut().filter(|share| share.is_some()) {
+                    *share = None;
+                    self.withheld.store(true, Ordering::Relaxed);
+                }
+                serialize(&shares).expect("re-encodes")
+            } else {
+                data
+            };
+            self.inner.send_bytes_to(party, data, phase).await
+        }
+
+        async fn recv_bytes_from(
+            &self,
+            party: usize,
+            phase: &str,
+        ) -> Result<Vec<u8>, Self::RecvError> {
+            self.inner.recv_bytes_from(party, phase).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_withheld_output_share_is_an_error_not_a_flipped_output() {
+        let prg = compile("pub fn main(x: u8, y: u8) -> bool { x >= y }").unwrap();
+        let circuit: Circuit = prg.circuit.clone().unwrap_ssa().into();
+        let inputs = [
+            prg.parse_arg(0, "200u8").unwrap().as_bits(),
+            prg.parse_arg(1, "100u8").unwrap().as_bits(),
+        ];
+        let (p_eval, p_out) = (0, [0, 1]);
+
+        for deviant in [0, 1] {
+            let honest = 1 - deviant;
+            let mut channels = SimpleChannel::channels(2).into_iter();
+            let (c0, c1) = (channels.next().unwrap(), channels.next().unwrap());
+            let (honest_channel, deviant_inner) = if deviant == 0 { (c1, c0) } else { (c0, c1) };
+            let deviant_channel = WithholdingChannel {
+                inner: deviant_inner,
+                withheld: AtomicBool::new(false),
+            };
+
+            let (honest_result, _) = tokio::join!(
+                mpc(
+                    &honest_channel,
+                    &circuit,
+                    &inputs[honest],
+                    p_eval,
+                    honest,
+                    &p_out,
+                    None
+                ),
+                mpc(
+                    &deviant_channel,
+                    &circuit,
+                    &inputs[deviant],
+                    p_eval,
+                    deviant,
+                    &p_out,
+                    None
+                ),
+            );
+
+            assert!(deviant_channel.withheld.load(Ordering::Relaxed));
+            match honest_result {
+                Err(Error::MpcError(MpcError::InvalidOutputMac(_))) => {}
+                Ok(output) => panic!(
+                    "party {deviant} withheld its output share and party {honest} still output \
+                     {} (200 >= 100 is true)",
+                    prg.parse_output(&output).unwrap()
+                ),
+                Err(e) => panic!("expected InvalidOutputMac, got {e:?}"),
+            }
+        }
     }
 }
