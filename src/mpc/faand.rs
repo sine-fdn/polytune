@@ -651,6 +651,18 @@ pub(crate) async fn fashare(
                 return Err(Error::InvalidBitValue);
             }
             bi[r] ^= dm_k[k][r][0] != 0;
+            // Pk's claimed bit must match the MAC Pk holds under our key, before we open d_b.
+            // Otherwise Pk could claim the opposite of its bit and learn our delta from d_b.
+            let start = if i > k { 1 + (i - 1) * 16 } else { 1 + i * 16 };
+            let Some(Ok(mac)) = dm_k[k][r].get(start..start + 16).map(Block::try_from) else {
+                return Err(Error::InvalidLength);
+            };
+            let key = xishares[l + r].1.0[k].1;
+            let claimed =
+                Block::conditional_select(&key.0, &(key.0 ^ delta.0), Choice::from(dm_k[k][r][0]));
+            if mac != claimed {
+                return Err(Error::AShareClaimedBitWrongMAC);
+            }
         }
         di_bi[r] = Block::conditional_select(&d0[r], &d1[r], Choice::from(u8::from(bi[r])));
     }
