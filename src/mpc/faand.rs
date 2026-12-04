@@ -47,6 +47,8 @@ pub enum Error {
     ABitWrongMAC,
     /// The xor of MACs is not equal to the XOR of corresponding keys or that XOR delta.
     AShareWrongMAC,
+    /// A bit opened in aShare does not match its MAC.
+    AShareClaimedBitWrongMAC,
     /// XOR of all values in FLaAND do not cancel out.
     LaANDXorNotZero,
     /// Wrong MAC of d when combining two leaky ANDs.
@@ -72,6 +74,9 @@ impl fmt::Display for Error {
             Error::KOSConsistencyCheckFailed => write!(f, "KOS OT consistency check failed"),
             Error::ABitWrongMAC => write!(f, "Wrong MAC in aBit"),
             Error::AShareWrongMAC => write!(f, "Wrong MAC in aShare"),
+            Error::AShareClaimedBitWrongMAC => {
+                write!(f, "Opened bit does not match its MAC in aShare")
+            }
             Error::LaANDXorNotZero => write!(f, "XOR of values in LaAND not zero"),
             Error::AANDWrongMAC => write!(f, "Wrong MAC of d in leaky AND combination"),
             Error::BeaverWrongMAC => write!(f, "Wrong MAC of e (Beaver triple)"),
@@ -1199,4 +1204,149 @@ fn combine_two_leaky_ands(
     let zshare = Share(zbit, zauth);
 
     Ok((xshare, y1, zshare))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rand::random;
+
+    use super::{Error, fashare, shared_rng, shared_rng_pairwise};
+    use crate::{
+        channel::{Channel, SimpleChannel},
+        mpc::data_types::Delta,
+        utils::{deserialize, serialize},
+    };
+
+    /// A party that runs the protocol honestly except that, in its "fashare ver" message, it
+    /// claims the opposite of its bit in the first check round.
+    struct FlippingChannel {
+        inner: SimpleChannel,
+        flipped: AtomicBool,
+    }
+
+    impl Channel for FlippingChannel {
+        type SendError = <SimpleChannel as Channel>::SendError;
+        type RecvError = <SimpleChannel as Channel>::RecvError;
+
+        async fn send_bytes_to(
+            &self,
+            party: usize,
+            data: Vec<u8>,
+            phase: &str,
+        ) -> Result<(), Self::SendError> {
+            let data = if phase == "fashare ver" {
+                let mut dm: Vec<Vec<u8>> = deserialize(&data).expect("a fashare ver message");
+                dm[0][0] ^= 1;
+                self.flipped.store(true, Ordering::Relaxed);
+                serialize(&dm).expect("re-encodes")
+            } else {
+                data
+            };
+            self.inner.send_bytes_to(party, data, phase).await
+        }
+
+        async fn recv_bytes_from(
+            &self,
+            party: usize,
+            phase: &str,
+        ) -> Result<Vec<u8>, Self::RecvError> {
+            self.inner.recv_bytes_from(party, phase).await
+        }
+    }
+
+    /// An honest party's channel that records whether the party opened d_b, its
+    /// "fashare di_bi" message.
+    struct RecordingChannel {
+        inner: SimpleChannel,
+        opened_d_b: AtomicBool,
+    }
+
+    impl Channel for RecordingChannel {
+        type SendError = <SimpleChannel as Channel>::SendError;
+        type RecvError = <SimpleChannel as Channel>::RecvError;
+
+        async fn send_bytes_to(
+            &self,
+            party: usize,
+            data: Vec<u8>,
+            phase: &str,
+        ) -> Result<(), Self::SendError> {
+            if phase == "fashare di_bi" {
+                self.opened_d_b.store(true, Ordering::Relaxed);
+            }
+            self.inner.send_bytes_to(party, data, phase).await
+        }
+
+        async fn recv_bytes_from(
+            &self,
+            party: usize,
+            phase: &str,
+        ) -> Result<Vec<u8>, Self::RecvError> {
+            self.inner.recv_bytes_from(party, phase).await
+        }
+    }
+
+    async fn run_fashare(channel: &impl Channel, i: usize) -> Result<(), Error> {
+        let n = 2;
+        let delta = Delta(random());
+        let mut pairwise = shared_rng_pairwise(channel, i, n).await?;
+        let mut multi = shared_rng(channel, i, n).await?;
+        fashare((channel, delta), i, n, 8, &mut pairwise, &mut multi).await?;
+        Ok(())
+    }
+
+    /// The other parties open d_b, the XOR of their keys on the claimed bits plus b times their
+    /// delta, where b is the XOR of the claimed bits. A party that claims the opposite of its bit
+    /// gets K ^ !x * delta back, which XORed with its own MAC K ^ x * delta is the honest delta.
+    #[tokio::test]
+    async fn a_claimed_bit_that_does_not_match_its_mac_is_an_error_not_a_revealed_delta() {
+        // Both orders: a party finds the MAC under its key at a different place in dm
+        // depending on whether its index is above or below the sender's.
+        for deviant in [0, 1] {
+            let honest = 1 - deviant;
+            let mut channels = SimpleChannel::channels(2).into_iter();
+            let (c0, c1) = (channels.next().unwrap(), channels.next().unwrap());
+            let (honest_inner, deviant_inner) = if deviant == 0 { (c1, c0) } else { (c0, c1) };
+            let honest_channel = RecordingChannel {
+                inner: honest_inner,
+                opened_d_b: AtomicBool::new(false),
+            };
+            let deviant_channel = FlippingChannel {
+                inner: deviant_inner,
+                flipped: AtomicBool::new(false),
+            };
+
+            // Wait for the honest party only: once it rejects, the deviant waits forever for
+            // its d_b.
+            let honest_run = run_fashare(&honest_channel, honest);
+            let deviant_run = run_fashare(&deviant_channel, deviant);
+            tokio::pin!(honest_run, deviant_run);
+            let honest_result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                tokio::select! {
+                    result = &mut honest_run => result,
+                    _ = &mut deviant_run => honest_run.await,
+                }
+            })
+            .await
+            .expect("the honest party finishes");
+
+            assert!(deviant_channel.flipped.load(Ordering::Relaxed));
+            // The check must come before d_b is opened: an error after it is too late.
+            assert!(
+                !honest_channel.opened_d_b.load(Ordering::Relaxed),
+                "party {deviant} claimed the opposite of its bit and party {honest} still opened \
+                 d_b, which reveals its delta"
+            );
+            match honest_result {
+                Err(Error::AShareClaimedBitWrongMAC) => {}
+                Ok(()) => panic!(
+                    "party {deviant} claimed the opposite of its bit and party {honest} accepted \
+                     it, opening d_b for the wrong bit, which reveals its delta"
+                ),
+                Err(e) => panic!("expected AShareClaimedBitWrongMAC, got {e:?}"),
+            }
+        }
+    }
 }
