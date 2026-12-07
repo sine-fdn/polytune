@@ -8,14 +8,18 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch: # Allows a manual redeploy from the Actions tab
 
 jobs:
-  deploy:
+  # Build and deploy run as separate jobs, as in GitHub's Pages template.
+  # Deploying in the same job right after the upload can fail when the artifact
+  # is not yet listed for the run, and re-running that job uploads a second
+  # artifact with the same name, which deploy-pages rejects. With separate jobs,
+  # "Re-run failed jobs" re-runs only the deploy and reuses the one artifact.
+  build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # To push a branch
-      pages: write # To push to a GitHub Pages site
-      id-token: write # To update the deployment status
+      contents: read
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -34,6 +38,14 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: "docs/book"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write # To push to a GitHub Pages site
+      id-token: write # To update the deployment status
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
