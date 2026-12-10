@@ -79,6 +79,10 @@ impl<OT: OtReceiver<Msg = Block> + SemiHonest> Sender<OT> {
         let zero = vec![0u8; ncols / 8];
         let uvec: Vec<Vec<u8>> =
             recv_vec_from(channel, p_to, "ALSZ_OT_setup", self.rngs.len()).await?;
+        // `xor_inplace` zips, so a short row would otherwise be silently accepted.
+        if uvec.iter().any(|u| u.len() != ncols / 8) {
+            return Err(Error::InvalidLength);
+        }
         for (j, (b, rng)) in self.s.iter().zip(self.rngs.iter_mut()).enumerate() {
             let range = j * ncols / 8..(j + 1) * ncols / 8;
             let q = &mut qs[range];
