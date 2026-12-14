@@ -663,6 +663,12 @@ pub(crate) async fn fashare(
             if mac != claimed {
                 return Err(Error::AShareClaimedBitWrongMAC);
             }
+            // Pk's revealed dm must also open the commitment cm that Pk broadcast before it saw
+            // any other party's dm. Otherwise colluding parties could choose their dm after
+            // seeing the honest parties' and so pass the consistency check of the deltas in 3 d).
+            if !open_commitment(&c0_c1_cm_k[k][r].2, &dm_k[k][r]) {
+                return Err(Error::CommitmentCouldNotBeOpened);
+            }
         }
         di_bi[r] = Block::conditional_select(&d0[r], &d1[r], Choice::from(u8::from(bi[r])));
     }
@@ -1224,7 +1230,7 @@ mod tests {
 
     use rand::random;
 
-    use super::{Error, fashare, shared_rng, shared_rng_pairwise};
+    use super::{Commitment, Error, fashare, shared_rng, shared_rng_pairwise};
     use crate::{
         channel::{Channel, SimpleChannel},
         mpc::data_types::Delta,
@@ -1358,6 +1364,95 @@ mod tests {
                      it, opening d_b for the wrong bit, which reveals its delta"
                 ),
                 Err(e) => panic!("expected AShareClaimedBitWrongMAC, got {e:?}"),
+            }
+        }
+    }
+
+    /// A party that runs the protocol honestly except that, in its "fashare comm" message, it
+    /// changes its commitment cm to dm in the first check round, so that the dm it reveals later
+    /// no longer opens it.
+    struct CommitmentChangingChannel {
+        inner: SimpleChannel,
+        changed: AtomicBool,
+    }
+
+    impl Channel for CommitmentChangingChannel {
+        type SendError = <SimpleChannel as Channel>::SendError;
+        type RecvError = <SimpleChannel as Channel>::RecvError;
+
+        async fn send_bytes_to(
+            &self,
+            party: usize,
+            data: Vec<u8>,
+            phase: &str,
+        ) -> Result<(), Self::SendError> {
+            let data = if phase == "fashare comm" {
+                let mut commitments: Vec<(Commitment, Commitment, Commitment)> =
+                    deserialize(&data).expect("a fashare comm message");
+                commitments[0].2.0[0] ^= 1;
+                self.changed.store(true, Ordering::Relaxed);
+                serialize(&commitments).expect("re-encodes")
+            } else {
+                data
+            };
+            self.inner.send_bytes_to(party, data, phase).await
+        }
+
+        async fn recv_bytes_from(
+            &self,
+            party: usize,
+            phase: &str,
+        ) -> Result<Vec<u8>, Self::RecvError> {
+            self.inner.recv_bytes_from(party, phase).await
+        }
+    }
+
+    /// dm is committed before any party reveals its dm, so that colluding parties cannot choose
+    /// their MACs and bits after seeing the honest parties'. That only holds if the revealed dm
+    /// is checked against the commitment, before d_b is opened.
+    #[tokio::test]
+    async fn a_revealed_dm_that_does_not_open_its_commitment_is_an_error() {
+        for deviant in [0, 1] {
+            let honest = 1 - deviant;
+            let mut channels = SimpleChannel::channels(2).into_iter();
+            let (c0, c1) = (channels.next().unwrap(), channels.next().unwrap());
+            let (honest_inner, deviant_inner) = if deviant == 0 { (c1, c0) } else { (c0, c1) };
+            let honest_channel = RecordingChannel {
+                inner: honest_inner,
+                opened_d_b: AtomicBool::new(false),
+            };
+            let deviant_channel = CommitmentChangingChannel {
+                inner: deviant_inner,
+                changed: AtomicBool::new(false),
+            };
+
+            // Wait for the honest party only: once it rejects, the deviant waits forever for
+            // its d_b.
+            let honest_run = run_fashare(&honest_channel, honest);
+            let deviant_run = run_fashare(&deviant_channel, deviant);
+            tokio::pin!(honest_run, deviant_run);
+            let honest_result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                tokio::select! {
+                    result = &mut honest_run => result,
+                    _ = &mut deviant_run => honest_run.await,
+                }
+            })
+            .await
+            .expect("the honest party finishes");
+
+            assert!(deviant_channel.changed.load(Ordering::Relaxed));
+            assert!(
+                !honest_channel.opened_d_b.load(Ordering::Relaxed),
+                "party {deviant}'s revealed dm did not open its commitment and party {honest} \
+                 still opened d_b"
+            );
+            match honest_result {
+                Err(Error::CommitmentCouldNotBeOpened) => {}
+                Ok(()) => panic!(
+                    "party {deviant}'s revealed dm did not open its commitment and party \
+                     {honest} accepted it"
+                ),
+                Err(e) => panic!("expected CommitmentCouldNotBeOpened, got {e:?}"),
             }
         }
     }
